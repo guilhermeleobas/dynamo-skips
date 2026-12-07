@@ -61,8 +61,14 @@ msg=$(git -C "$WORKTREE" rev-parse --short=11 HEAD)
 pixi run -w "$PIXI_WORKSPACE" -e "$PIXI_ENV" bash -c "
 set -e
 cd '$WORKTREE'
-python -m venv --system-site-packages .venv
+# Isolated venv: the shared pixi env has an editable torch install whose
+# import hook maps torchgen to ~/git/pytorch313, which would shadow the
+# worktree's own torchgen during codegen.
+python -m venv .venv
 source .venv/bin/activate
+pip install -r requirements.txt
+# The runner uses pytest-xdist. Pins match .ci/docker/requirements-ci.txt.
+pip install pytest==7.3.2 pytest-xdist==3.3.1 pytest-timeout==2.3.1
 export CCACHE_BASEDIR=\"\$HOME\"
 pip install -e . -v --no-build-isolation
 cd '$APP'

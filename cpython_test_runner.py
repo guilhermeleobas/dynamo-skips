@@ -15,6 +15,8 @@ import subprocess
 import re
 import os
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
 import argparse
@@ -61,7 +63,7 @@ def get_commit_hash(repo_path: str) -> str:
 
 def run_pytest_tests(module_names: Optional[List[str]] = None) -> str:
     """
-    Run unittest tests via micromamba and capture output.
+    Run the CPython tests with pytest-xdist and capture output.
 
     Args:
         module_names: Optional list of specific test modules (e.g., ['test_bool', 'test_set'])
@@ -80,7 +82,7 @@ def run_pytest_tests(module_names: Optional[List[str]] = None) -> str:
             if f.startswith('test_') and f.endswith('.py')
         ])
 
-    print(f"Running {len(test_files)} test file(s) via unittest")
+    print(f"Running {len(test_files)} test file(s) via pytest-xdist")
     print(f"Working directory: {PYTORCH_ROOT}")
     print(f"Environment: PYTORCH_TEST_WITH_DYNAMO=1")
     print()
@@ -89,29 +91,67 @@ def run_pytest_tests(module_names: Optional[List[str]] = None) -> str:
     env = os.environ.copy()
     env['PYTORCH_TEST_WITH_DYNAMO'] = '1'
 
-    all_output = []
+    with tempfile.TemporaryDirectory() as tmp:
+        junit_xml = Path(tmp) / "junit.xml"
+        # loadfile keeps each file on one worker, like the old one-process-per-file run.
+        # pytest stops at the first collection error unless told otherwise.
+        cmd = [
+            sys.executable, "-m", "pytest", *test_files,
+            "-n", "auto", "--dist", "loadfile",
+            "--continue-on-collection-errors",
+            "--timeout", "600",
+            "-p", "no:cacheprovider",
+            # test/conftest.py otherwise deselects decorator-skipped tests, and the
+            # dashboard counts them as skips.
+            "-p", "no:prune_skips_plugin",
+            f"--junitxml={junit_xml}",
+        ]
+        result = subprocess.run(cmd, cwd=PYTORCH_ROOT, capture_output=True, text=True, env=env)
+        if not junit_xml.exists():
+            raise RuntimeError(f"pytest wrote no junit xml:\n{result.stdout}\n{result.stderr}")
+        results = junit_to_unittest_output(junit_xml)
 
-    # Run each test file separately
-    for test_file in test_files:
-        cmd = [sys.executable, test_file, "-v"]
+    # Raw pytest output first: it has no TEST FILE marker, so the parser ignores it.
+    return '\n'.join([result.stdout, result.stderr, results])
 
-        print(f"  Running {test_file}...")
 
-        result = subprocess.run(
-            cmd,
-            cwd=PYTORCH_ROOT,
-            capture_output=True,
-            text=True,
-            timeout=600,  # 10 minute timeout per file
-            env=env
-        )
+def junit_to_unittest_output(junit_xml: Path) -> str:
+    """
+    Rewrite pytest junit results as `unittest -v` lines grouped under TEST FILE
+    markers, the format parse_pytest_output and every saved data file use.
+    """
+    by_module: Dict[str, List[str]] = {}
+    for case in ET.parse(junit_xml).iter("testcase"):
+        # classname is "<module>.<class>", e.g. test_bool.BoolTest.
+        # Collection errors have no class; their traceback is in the raw output.
+        parts = case.get("classname", "").split(".")
+        if len(parts) < 2 or not parts[-2].startswith("test_"):
+            continue
+        module, cls, name = parts[-2], parts[-1], case.get("name")
 
-        # Add markers so we know which test file this output came from
-        all_output.append(f"\n=== TEST FILE: {test_file} ===\n")
-        all_output.append(result.stdout)
-        all_output.append(result.stderr)
+        skipped, failure, error = case.find("skipped"), case.find("failure"), case.find("error")
+        if error is not None:
+            message = (error.get("message") or "").split("\n")[0]
+            status = f"ERROR {message}"
+        elif failure is not None:
+            status = "FAIL"
+        elif skipped is not None and skipped.get("type") == "pytest.xfail":
+            status = "expected failure"
+        elif skipped is not None:
+            reason = skipped.get("message") or ""
+            # pytest prefixes unittest skip reasons; unittest itself does not, and prints the repr.
+            status = f"skipped {reason.removeprefix('Skipped: ')!r}"
+        else:
+            status = "ok"
+        by_module.setdefault(module, []).append(f"{name} (__main__.{cls}.{name}) ... {status}")
 
-    return '\n'.join(all_output)
+    out = []
+    for module in sorted(by_module):
+        lines = by_module[module]
+        out.append(f"\n=== TEST FILE: {TEST_SUBDIR}/{module}.py ===\n")
+        out.extend(lines)
+        out.append(f"\nRan {len(lines)} tests\n")
+    return '\n'.join(out)
 
 
 def parse_pytest_output(
